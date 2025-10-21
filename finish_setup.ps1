@@ -4,8 +4,11 @@ param(
 )
 
 function Write-File($Path, $Content) {
-  $dir = Split-Path $Path
-  if (-not (Test-Path $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+  # Lấy thư mục cha, có thể rỗng nếu file ở root
+  $dir = Split-Path -Path $Path -Parent
+  if (-not [string]::IsNullOrWhiteSpace($dir) -and -not (Test-Path $dir)) {
+    New-Item -ItemType Directory -Path $dir -Force | Out-Null
+  }
   $Content | Out-File -FilePath $Path -Encoding utf8 -Force
 }
 
