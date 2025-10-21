@@ -1,4 +1,3 @@
-from template_wizard import TemplateWizardDialog
 import sys
 import os
 import time
@@ -8,18 +7,30 @@ from typing import Optional, Tuple, List, Dict
 
 import numpy as np
 import cv2
-import mss
-from PIL import Image, ImageQt
-
 from PyQt6 import QtCore, QtGui, QtWidgets
 
+import mss  # fallback screen grab
 import chess
 import chess.engine
+
+# Import Template Wizard dialog
+from template_wizard import TemplateWizardDialog
 
 # ========================= Helpers =========================
 def resource_path(relative_path: str) -> str:
     base_path = getattr(sys, "_MEIPASS", os.path.abspath(os.path.dirname(__file__)))
     return os.path.join(base_path, relative_path)
+
+def qimage_to_bgr(qimg: QtGui.QImage) -> np.ndarray:
+    qimg = qimg.convertToFormat(QtGui.QImage.Format.Format_BGR888)
+    width = qimg.width()
+    height = qimg.height()
+    bytes_per_line = qimg.bytesPerLine()
+    ptr = qimg.bits()
+    ptr.setsize(bytes_per_line * height)
+    arr = np.frombuffer(ptr, np.uint8).reshape((height, bytes_per_line))
+    arr = arr[:, : width * 3].reshape((height, width, 3))
+    return arr
 
 # ========================= Config =========================
 @dataclass
@@ -36,10 +47,11 @@ class Config:
     always_on_top: bool = True
     analysis_refresh_if_no_move_s: float = 2.0
 
-    # New: player side + auto resync
+    # Player side + gating
     my_side: str = "both"  # 'white' | 'black' | 'both'
     analysis_when_my_turn_only: bool = True
 
+    # Auto-Resync
     auto_resync: bool = True
     resync_every_loops: int = 12
     resync_match_thresh: float = 0.78
@@ -92,11 +104,10 @@ def load_templates(folder: str) -> Dict[str, np.ndarray]:
 
 def get_fen_from_image(board_img_bgr: np.ndarray, templates: Dict[str, np.ndarray], white_bottom=True, match_thresh=0.78) -> str:
     h, w = board_img_bgr.shape[:2]
-    cell_w = w // 8
-    cell_h = h // 8
+    cell_w = max(1, w // 8)
+    cell_h = max(1, h // 8)
     gray_board = cv2.cvtColor(board_img_bgr, cv2.COLOR_BGR2GRAY)
 
-    # Chuẩn hóa template về kích thước ô
     tmpls = {}
     for key, img in templates.items():
         g = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
@@ -109,8 +120,11 @@ def get_fen_from_image(board_img_bgr: np.ndarray, templates: Dict[str, np.ndarra
         empty = 0
         for c in range(8):
             x1, y1 = c * cell_w, r * cell_h
-            x2, y2 = x1 + cell_w, y1 + cell_h
+            x2, y2 = min(w, x1 + cell_w), min(h, y1 + cell_h)
             cell = gray_board[y1:y2, x1:x2]
+            if cell.size == 0:
+                empty += 1
+                continue
             best_piece, best_val = None, -1.0
             for key, tmpl in tmpls.items():
                 if tmpl.shape[0] > cell.shape[0] or tmpl.shape[1] > cell.shape[1]:
@@ -130,8 +144,6 @@ def get_fen_from_image(board_img_bgr: np.ndarray, templates: Dict[str, np.ndarra
         if empty > 0:
             row += str(empty)
         rows.append(row)
-
-    # A8 top-left -> H1 bottom-right layout
     placement = "/".join(rows)
     return placement
 
@@ -167,7 +179,6 @@ class ChessAnalyzer:
                 limit = chess.engine.Limit(time=self.cfg.movetime_ms / 1000)
             else:
                 limit = chess.engine.Limit(depth=self.cfg.search_depth)
-
             infos = self.engine.analyse(self.board, limit, multipv=self.cfg.multipv)
             if isinstance(infos, dict):
                 infos = [infos]
@@ -179,7 +190,7 @@ class ChessAnalyzer:
                 pv = info.get("pv")
                 if not pv:
                     continue
-                # San PV (đầy đủ hơn) — không làm thay đổi board chính
+                # PV (SAN)
                 tmp_board = self.board.copy()
                 pv_san_list = []
                 for mv in pv[:20]:
@@ -196,7 +207,7 @@ class ChessAnalyzer:
                 seldepth = info.get("seldepth")
                 nodes = info.get("nodes")
                 nps = info.get("nps")
-                t = info.get("time")  # giây (nếu có)
+                t = info.get("time")
 
                 if best_adv["depth"] is None or (depth or 0) > (best_adv["depth"] or 0):
                     best_adv.update({"depth": depth, "seldepth": seldepth, "nodes": nodes, "nps": nps, "time": t})
@@ -259,17 +270,22 @@ class ChessAnalyzer:
         if b.has_queenside_castling_rights(chess.BLACK): s += "q"
         return s if s else "-"
 
-# ========================= Calibration, Screen, Detection =========================
+# ========================= Calibration & Screen Grabbers =========================
 class BoardCalibrator:
     def __init__(self):
         self.roi: Optional[Tuple[int, int, int, int]] = None
         self.white_bottom: bool = True
+        self.qt_screen: Optional[QtGui.QScreen] = None
+        self.screen_index: Optional[int] = None
 
-    def set_roi(self, x1, y1, x2, y2, white_bottom=True):
+    def set_roi(self, x1, y1, x2, y2, white_bottom=True,
+                qt_screen: Optional[QtGui.QScreen]=None, screen_index: Optional[int]=None):
         x1, x2 = int(min(x1, x2)), int(max(x1, x2))
         y1, y2 = int(min(y1, y2)), int(max(y1, y2))
         self.roi = (x1, y1, x2, y2)
         self.white_bottom = bool(white_bottom)
+        self.qt_screen = qt_screen
+        self.screen_index = screen_index
 
     def is_ready(self) -> bool:
         return self.roi is not None
@@ -308,11 +324,30 @@ class ScreenGrabber:
         img = np.array(shot)[:, :, :3]
         return img
 
-    def grab_full(self) -> np.ndarray:
-        mon = self.sct.monitors[1]
-        shot = self.sct.grab(mon)
-        return np.array(shot)[:, :, :3]
+class QtScreenGrabber:
+    def __init__(self, screen: QtGui.QScreen):
+        self.screen = screen
+        self.roi = None
 
+    def set_roi(self, roi: Tuple[int, int, int, int]):
+        self.roi = roi
+
+    def grab(self) -> Optional[np.ndarray]:
+        if self.roi is None or self.screen is None:
+            return None
+        pm = self.screen.grabWindow(0)
+        img = qimage_to_bgr(pm.toImage())
+        geom = self.screen.geometry()
+        x1, y1, x2, y2 = self.roi
+        lx1 = max(0, x1 - geom.x())
+        ly1 = max(0, y1 - geom.y())
+        lx2 = min(geom.width(), x2 - geom.x())
+        ly2 = min(geom.height(), y2 - geom.y())
+        if lx1 >= lx2 or ly1 >= ly2:
+            return None
+        return img[ly1:ly2, lx1:lx2].copy()
+
+# ========================= Move Detector =========================
 class MoveDetector:
     def __init__(self, calibrator: BoardCalibrator, cfg: Config):
         self.calib = calibrator
@@ -384,16 +419,12 @@ class Worker(QtCore.QThread):
         self.analyzer = analyzer
         self.calib = calibrator
         self.stop_flag = False
-        self.grabber = ScreenGrabber()
-        self.detector = MoveDetector(calibrator, cfg)
         self.prev_roi = None
         self.last_analysis_ts = 0.0
         self.loop_count = 0
-
-        # Auto-resync
-        self.templates = None
-        if self.cfg.templates_dir and os.path.isdir(self.cfg.templates_dir):
-            self.templates = load_templates(self.cfg.templates_dir)
+        self.detector = MoveDetector(calibrator, cfg)
+        self.templates = load_templates(cfg.templates_dir) if cfg.templates_dir else None
+        # Grabber chọn sau khi thread start (theo calib)
 
     def is_my_turn(self) -> bool:
         if self.cfg.my_side == "both":
@@ -404,22 +435,28 @@ class Worker(QtCore.QThread):
     def run(self):
         if not self.calib.is_ready():
             return
-        self.grabber.set_roi(self.calib.roi)
+
+        # Chọn grabber theo calibrator
+        if getattr(self.calib, "qt_screen", None) is not None:
+            grabber = QtScreenGrabber(self.calib.qt_screen)
+        else:
+            grabber = ScreenGrabber()
+        grabber.set_roi(self.calib.roi)
 
         while not self.stop_flag:
-            roi_img = self.grabber.grab()
+            roi_img = grabber.grab()
             if roi_img is None:
                 time.sleep(self.cfg.capture_interval_s)
                 continue
 
-            # 1) Detect move
+            # Detect move
             uci = self.detector.detect_move_uci(self.analyzer.board, self.prev_roi, roi_img)
             self.prev_roi = roi_img
             pushed = False
             if uci:
                 pushed = self.analyzer.push_move(uci)
 
-            # 2) Auto-resync (định kỳ)
+            # Auto-resync định kỳ
             self.loop_count += 1
             resynced = False
             if self.cfg.auto_resync and self.templates and (self.loop_count % max(1, self.cfg.resync_every_loops) == 0):
@@ -429,12 +466,11 @@ class Worker(QtCore.QThread):
                     if visual and visual != logical:
                         self.analyzer.apply_piece_placement(visual)
                         resynced = True
-                        # reset prev to tránh diff giả
                         self.prev_roi = roi_img
                 except Exception:
                     pass
 
-            # 3) Phân tích (gating theo "my turn")
+            # Gating phân tích theo lượt
             now = time.time()
             need_refresh = (now - self.last_analysis_ts) >= self.cfg.analysis_refresh_if_no_move_s
             should_analyse = True
@@ -442,7 +478,10 @@ class Worker(QtCore.QThread):
                 should_analyse = False
 
             if pushed or resynced or (should_analyse and need_refresh):
-                result = self.analyzer.analyse_top()
+                try:
+                    result = self.analyzer.analyse_top()
+                except Exception as e:
+                    result = {"lines": [], "depth": "-", "advanced": {}, "fen": self.analyzer.get_fen()}
                 result["last_move"] = uci if pushed else None
                 result["resynced"] = resynced
                 result["my_turn"] = self.is_my_turn()
@@ -454,7 +493,7 @@ class Worker(QtCore.QThread):
     def stop(self):
         self.stop_flag = True
 
-# ========================= Calibrate Dialog =========================
+# ========================= Calibrate Dialog (select screen + Qt screenshot) =========================
 class ClickableLabel(QtWidgets.QLabel):
     clicked = QtCore.pyqtSignal(int, int)
     def mousePressEvent(self, ev: QtGui.QMouseEvent) -> None:
@@ -467,8 +506,21 @@ class CalibrateDialog(QtWidgets.QDialog):
         super().__init__(parent)
         self.setWindowTitle("Chọn 2 góc bàn cờ: Trên-Trái (A8) và Dưới-Phải (H1)")
         self.setModal(True)
-        self.points = []
+
+        self.points: List[Tuple[int,int]] = []
         self.scale = 0.6
+        self.scale_x = 1.0
+        self.scale_y = 1.0
+        self.selected_screen_idx = 0
+        self.selected_screen: Optional[QtGui.QScreen] = None
+
+        # Top controls
+        top_bar = QtWidgets.QHBoxLayout()
+        self.cb_screen = QtWidgets.QComboBox()
+        self.btn_refresh = QtWidgets.QPushButton("Chụp lại")
+        top_bar.addWidget(QtWidgets.QLabel("Màn hình:"))
+        top_bar.addWidget(self.cb_screen, 1)
+        top_bar.addWidget(self.btn_refresh)
 
         self.lbl = ClickableLabel()
         self.lbl.setAlignment(QtCore.Qt.AlignmentFlag.AlignLeft | QtCore.Qt.AlignmentFlag.AlignTop)
@@ -477,8 +529,7 @@ class CalibrateDialog(QtWidgets.QDialog):
         self.chk_white_bottom = QtWidgets.QCheckBox("White ở phía dưới")
         self.chk_white_bottom.setChecked(True)
 
-        self.btn_ok = QtWidgets.QPushButton("OK")
-        self.btn_ok.setEnabled(False)
+        self.btn_ok = QtWidgets.QPushButton("OK"); self.btn_ok.setEnabled(False)
         self.btn_cancel = QtWidgets.QPushButton("Hủy")
 
         btns = QtWidgets.QHBoxLayout()
@@ -488,43 +539,85 @@ class CalibrateDialog(QtWidgets.QDialog):
         btns.addWidget(self.btn_cancel)
 
         lay = QtWidgets.QVBoxLayout(self)
+        lay.addLayout(top_bar)
         lay.addWidget(self.lbl)
         lay.addLayout(btns)
 
-        self.sct = mss.mss()
-        mon = self.sct.monitors[1]
-        shot = self.sct.grab(mon)
-        img = np.array(shot)[:, :, :3]
-        pil_img = Image.fromarray(cv2.cvtColor(img, cv2.COLOR_BGR2RGB))
-        self.orig_w, self.orig_h = pil_img.size
-        disp = pil_img.resize((int(self.orig_w*self.scale), int(self.orig_h*self.scale)))
-        qimg = ImageQt.ImageQt(disp)
-        self.pixmap = QtGui.QPixmap.fromImage(qimg)
-        self.lbl.setPixmap(self.pixmap)
-        self.lbl.setMinimumSize(self.pixmap.size())
-
+        # Bind
+        self._populate_screens()
+        self.cb_screen.currentIndexChanged.connect(self.on_screen_changed)
+        self.btn_refresh.clicked.connect(self.refresh_screenshot)
         self.lbl.clicked.connect(self.on_click)
         self.btn_ok.clicked.connect(self.accept)
         self.btn_cancel.clicked.connect(self.reject)
 
+        self.refresh_screenshot()
+
+    def _populate_screens(self):
+        self.cb_screen.clear()
+        screens = QtGui.QGuiApplication.screens()
+        for i, s in enumerate(screens):
+            g = s.geometry()
+            dpi = s.logicalDotsPerInch()
+            scale_pct = int(round(dpi / 96.0 * 100))
+            name = s.name() or f"Screen {i}"
+            self.cb_screen.addItem(f"#{i} {name} - {g.width()}x{g.height()} @ {scale_pct}%", userData=i)
+        self.selected_screen_idx = self.cb_screen.currentIndex()
+        self.selected_screen = screens[self.selected_screen_idx] if screens else None
+
+    def on_screen_changed(self, idx: int):
+        screens = QtGui.QGuiApplication.screens()
+        self.selected_screen_idx = idx
+        self.selected_screen = screens[idx] if 0 <= idx < len(screens) else None
+        self.points.clear()
+        self.btn_ok.setEnabled(False)
+        self.refresh_screenshot()
+
+    def _grab_screen_pixmap(self) -> QtGui.QPixmap:
+        try:
+            if self.selected_screen:
+                return self.selected_screen.grabWindow(0)
+        except Exception:
+            pass
+        pm = QtGui.QPixmap(1280, 720)
+        pm.fill(QtGui.QColor("white"))
+        return pm
+
+    def refresh_screenshot(self):
+        pm = self._grab_screen_pixmap()
+        disp_pm = pm.scaled(int(pm.width()*self.scale), int(pm.height()*self.scale),
+                            QtCore.Qt.AspectRatioMode.KeepAspectRatio,
+                            QtCore.Qt.TransformationMode.SmoothTransformation)
+        self.scale_x = disp_pm.width() / pm.width()
+        self.scale_y = disp_pm.height() / pm.height()
+        self._orig_pm = pm
+        self._disp_pm = disp_pm
+        self.lbl.setPixmap(self._disp_pm)
+        self.lbl.setMinimumSize(self._disp_pm.size())
+
     def on_click(self, x, y):
-        painter = QtGui.QPainter(self.pixmap)
-        pen = QtGui.QPen(QtGui.QColor(255, 0, 0), 2)
-        painter.setPen(pen)
+        pm = QtGui.QPixmap(self._disp_pm)
+        painter = QtGui.QPainter(pm)
+        painter.setPen(QtGui.QPen(QtGui.QColor(255,0,0), 2))
         painter.drawEllipse(QtCore.QPoint(x, y), 4, 4)
         painter.end()
-        self.lbl.setPixmap(self.pixmap)
-        rx = int(x / self.scale)
-        ry = int(y / self.scale)
+        self._disp_pm = pm
+        self.lbl.setPixmap(self._disp_pm)
+
+        rx = int(x / self.scale_x)
+        ry = int(y / self.scale_y)
         self.points.append((rx, ry))
         if len(self.points) >= 2:
             self.btn_ok.setEnabled(True)
 
-    def get_result(self) -> Optional[Tuple[Tuple[int,int,int,int], bool]]:
-        if self.result() == QtWidgets.QDialog.DialogCode.Accepted and len(self.points) >= 2:
-            white_bottom = self.chk_white_bottom.isChecked()
+    def get_result(self) -> Optional[Tuple[Tuple[int,int,int,int], bool, int]]:
+        if self.result() == QtWidgets.QDialog.DialogCode.Accepted and len(self.points) >= 2 and self.selected_screen:
             (x1, y1), (x2, y2) = self.points[0], self.points[1]
-            return (x1, y1, x2, y2), white_bottom
+            geom = self.selected_screen.geometry()
+            gx1, gy1 = geom.x() + x1, geom.y() + y1
+            gx2, gy2 = geom.x() + x2, geom.y() + y2
+            white_bottom = self.chk_white_bottom.isChecked()
+            return (gx1, gy1, gx2, gy2), white_bottom, self.selected_screen_idx
         return None
 
 # ========================= Main Window (PyQt6) =========================
@@ -532,7 +625,7 @@ class MainWindow(QtWidgets.QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("Offline Chess Assistant 2.0 (PyQt6)")
-        self.setFixedSize(640, 520)
+        self.setFixedSize(680, 540)
 
         self.cfg = Config()
         self.calib = BoardCalibrator()
@@ -542,15 +635,6 @@ class MainWindow(QtWidgets.QMainWindow):
         self._build_ui()
         if self.cfg.always_on_top:
             self._set_always_on_top(True)
-            
-    def on_open_wizard(self):
-        if not self.calib.is_ready():
-            QtWidgets.QMessageBox.warning(self, "Template Wizard", "Bạn cần hiệu chỉnh ROI trước.")
-            return
-        dlg = TemplateWizardDialog(self.calib.roi, self.calib.white_bottom, self)
-        if dlg.exec():
-        # không cần làm gì; wizard đã lưu file. Gợi ý người dùng chọn thư mục vừa lưu:
-            pass
 
     def _build_ui(self):
         central = QtWidgets.QWidget()
@@ -563,17 +647,18 @@ class MainWindow(QtWidgets.QMainWindow):
         self.ed_path = QtWidgets.QLineEdit(self.cfg.stockfish_path)
         btn_browse = QtWidgets.QPushButton("Browse")
         btn_browse.clicked.connect(self.on_browse)
-        grid.addWidget(self.ed_path, row, 1, 1, 3)
-        grid.addWidget(btn_browse, row, 4)
+        grid.addWidget(self.ed_path, row, 1, 1, 4)
+        grid.addWidget(btn_browse, row, 5)
         row += 1
 
         # Engine settings
-        self.spin_depth = QtWidgets.QSpinBox()
-        self.spin_depth.setRange(4, 40); self.spin_depth.setValue(self.cfg.search_depth)
+        self.spin_depth = QtWidgets.QSpinBox(); self.spin_depth.setRange(4, 40); self.spin_depth.setValue(self.cfg.search_depth)
         self.chk_use_time = QtWidgets.QCheckBox("Dùng thời gian (ms)")
         self.spin_time = QtWidgets.QSpinBox(); self.spin_time.setRange(50, 5000); self.spin_time.setValue(250); self.spin_time.setEnabled(False)
         self.chk_use_time.toggled.connect(lambda b: self.spin_time.setEnabled(b))
         self.spin_multipv = QtWidgets.QSpinBox(); self.spin_multipv.setRange(1, 5); self.spin_multipv.setValue(self.cfg.multipv)
+        self.chk_topmost = QtWidgets.QCheckBox("Always on top"); self.chk_topmost.setChecked(self.cfg.always_on_top)
+        self.chk_topmost.toggled.connect(self._set_always_on_top)
 
         grid.addWidget(QtWidgets.QLabel("Depth:"), row, 0)
         grid.addWidget(self.spin_depth, row, 1)
@@ -582,28 +667,25 @@ class MainWindow(QtWidgets.QMainWindow):
         grid.addWidget(QtWidgets.QLabel("MultiPV:"), row, 4)
         grid.addWidget(self.spin_multipv, row, 5)
         row += 1
+        grid.addWidget(self.chk_topmost, row, 0)
+        row += 1
 
         # Player side
         grp_side = QtWidgets.QGroupBox("Tôi cầm quân")
         hb_side = QtWidgets.QHBoxLayout(grp_side)
-        self.rad_white = QtWidgets.QRadioButton("Trắng"); self.rad_black = QtWidgets.QRadioButton("Đen"); self.rad_both = QtWidgets.QRadioButton("Cả hai")
-        self.rad_both.setChecked(True)
-        hb_side.addWidget(self.rad_white); hb_side.addWidget(self.rad_black); hb_side.addWidget(self.rad_both)
-        hb_side.addStretch(1)
-
-        self.chk_topmost = QtWidgets.QCheckBox("Always on top"); self.chk_topmost.setChecked(self.cfg.always_on_top)
-        self.chk_topmost.toggled.connect(self._set_always_on_top)
-        grid.addWidget(grp_side, row, 0, 1, 5)
-        grid.addWidget(self.chk_topmost, row, 5)
+        self.rad_white = QtWidgets.QRadioButton("Trắng")
+        self.rad_black = QtWidgets.QRadioButton("Đen")
+        self.rad_both = QtWidgets.QRadioButton("Cả hai"); self.rad_both.setChecked(True)
+        hb_side.addWidget(self.rad_white); hb_side.addWidget(self.rad_black); hb_side.addWidget(self.rad_both); hb_side.addStretch(1)
+        grid.addWidget(grp_side, row, 0, 1, 6)
         row += 1
 
         # Controls
         self.btn_calib = QtWidgets.QPushButton("Hiệu chỉnh")
-        self.btn_start = QtWidgets.QPushButton("Bắt đầu")
-        self.btn_stop = QtWidgets.QPushButton("Dừng")
-        self.btn_sync = QtWidgets.QPushButton("Đồng bộ FEN (templates)")
+        self.btn_start = QtWidgets.QPushButton("Bắt đầu"); self.btn_start.setEnabled(False)
+        self.btn_stop  = QtWidgets.QPushButton("Dừng"); self.btn_stop.setEnabled(False)
+        self.btn_sync  = QtWidgets.QPushButton("Đồng bộ FEN (templates)")
 
-        self.btn_start.setEnabled(False); self.btn_stop.setEnabled(False)
         self.btn_calib.clicked.connect(self.on_calibrate)
         self.btn_start.clicked.connect(self.on_start)
         self.btn_stop.clicked.connect(self.on_stop)
@@ -617,7 +699,7 @@ class MainWindow(QtWidgets.QMainWindow):
         # Info row
         self.lbl_last = QtWidgets.QLabel("Last: -")
         self.lbl_depth = QtWidgets.QLabel("Depth: -")
-        self.lbl_status = QtWidgets.QLabel("")  # hiển thị “Resynced”/“Đợi lượt tôi...”
+        self.lbl_status = QtWidgets.QLabel("")
         grid.addWidget(self.lbl_last, row, 0, 1, 2)
         grid.addWidget(self.lbl_depth, row, 2, 1, 2)
         grid.addWidget(self.lbl_status, row, 4, 1, 2)
@@ -651,18 +733,12 @@ class MainWindow(QtWidgets.QMainWindow):
         adv.addWidget(self.lbl_nodes, 0, 1)
         adv.addWidget(self.lbl_nps, 0, 2)
         adv.addWidget(self.lbl_time, 0, 3)
-        self.txt_pv = QtWidgets.QPlainTextEdit()
-        self.txt_pv.setPlaceholderText("PV đầy đủ...")
-        self.txt_pv.setReadOnly(True)
+        self.txt_pv = QtWidgets.QPlainTextEdit(); self.txt_pv.setPlaceholderText("PV đầy đủ..."); self.txt_pv.setReadOnly(True)
         adv.addWidget(self.txt_pv, 1, 0, 1, 4)
         grid.addWidget(grp_adv, row, 0, 1, 6)
         row += 1
 
         # Auto-Resync config
-        self.btn_wizard = QtWidgets.QPushButton("Template Wizard")
-        self.btn_wizard.clicked.connect(self.on_open_wizard)
-        # ví dụ thêm vào layout rlay của grp_resync:
-        rlay.addWidget(self.btn_wizard, 2, 0, 1, 1)
         grp_resync = QtWidgets.QGroupBox("Tự động đồng bộ FEN")
         rlay = QtWidgets.QGridLayout(grp_resync)
         self.chk_auto_resync = QtWidgets.QCheckBox("Bật Auto-Resync"); self.chk_auto_resync.setChecked(True)
@@ -670,14 +746,15 @@ class MainWindow(QtWidgets.QMainWindow):
         self.spin_match_thresh = QtWidgets.QDoubleSpinBox(); self.spin_match_thresh.setRange(0.5, 0.99); self.spin_match_thresh.setSingleStep(0.01); self.spin_match_thresh.setValue(0.78)
         self.cb_builtin = QtWidgets.QComboBox(); self.cb_builtin.addItems(["(Không dùng built-in)", "Built-in: Lichess", "Built-in: Chess.com"])
         self.ed_templates = QtWidgets.QLineEdit()
-        btn_tmpl = QtWidgets.QPushButton("Chọn thư mục")
-        btn_tmpl.clicked.connect(self.on_pick_templates)
+        btn_tmpl = QtWidgets.QPushButton("Chọn thư mục"); btn_tmpl.clicked.connect(self.on_pick_templates)
+        self.btn_wizard = QtWidgets.QPushButton("Template Wizard"); self.btn_wizard.clicked.connect(self.on_open_wizard)
 
         rlay.addWidget(self.chk_auto_resync, 0, 0)
         rlay.addWidget(QtWidgets.QLabel("Mỗi N vòng:"), 0, 1)
         rlay.addWidget(self.spin_resync_loops, 0, 2)
         rlay.addWidget(QtWidgets.QLabel("Ngưỡng match:"), 0, 3)
         rlay.addWidget(self.spin_match_thresh, 0, 4)
+        rlay.addWidget(self.btn_wizard, 0, 5)
 
         rlay.addWidget(QtWidgets.QLabel("Templates:"), 1, 0)
         rlay.addWidget(self.cb_builtin, 1, 1, 1, 2)
@@ -701,15 +778,6 @@ class MainWindow(QtWidgets.QMainWindow):
         if folder:
             self.ed_templates.setText(folder)
 
-    def on_calibrate(self):
-        dlg = CalibrateDialog(self)
-        if dlg.exec():
-            res = dlg.get_result()
-            if res:
-                (x1, y1, x2, y2), white_bottom = res
-                self.calib.set_roi(x1, y1, x2, y2, white_bottom=white_bottom)
-                self.btn_start.setEnabled(True)
-
     def _resolve_templates_dir(self) -> Optional[str]:
         choice = self.cb_builtin.currentText()
         if choice.startswith("Built-in: Lichess"):
@@ -722,19 +790,38 @@ class MainWindow(QtWidgets.QMainWindow):
             p = self.ed_templates.text().strip()
             return p if p and os.path.isdir(p) else None
 
+    def on_calibrate(self):
+        dlg = CalibrateDialog(self)
+        if dlg.exec():
+            res = dlg.get_result()
+            if res:
+                (x1, y1, x2, y2), white_bottom, screen_idx = res
+                screens = QtGui.QGuiApplication.screens()
+                qt_screen = screens[screen_idx] if 0 <= screen_idx < len(screens) else None
+                self.calib.set_roi(x1, y1, x2, y2,
+                                   white_bottom=white_bottom,
+                                   qt_screen=qt_screen,
+                                   screen_index=screen_idx)
+                self.btn_start.setEnabled(True)
+
+    def on_open_wizard(self):
+        if not self.calib.is_ready():
+            QtWidgets.QMessageBox.warning(self, "Template Wizard", "Bạn cần hiệu chỉnh ROI trước.")
+            return
+        dlg = TemplateWizardDialog(self.calib.roi, self.calib.white_bottom, self, qt_screen=self.calib.qt_screen)
+        dlg.exec()
+
     def on_start(self):
         self.cfg.stockfish_path = self.ed_path.text().strip()
         self.cfg.search_depth = self.spin_depth.value()
         self.cfg.movetime_ms = self.spin_time.value() if self.chk_use_time.isChecked() else None
         self.cfg.multipv = self.spin_multipv.value()
 
-        # Player side
         if self.rad_white.isChecked(): self.cfg.my_side = "white"
         elif self.rad_black.isChecked(): self.cfg.my_side = "black"
         else: self.cfg.my_side = "both"
         self.cfg.analysis_when_my_turn_only = (self.cfg.my_side != "both")
 
-        # Auto-resync settings
         self.cfg.auto_resync = self.chk_auto_resync.isChecked()
         self.cfg.resync_every_loops = self.spin_resync_loops.value()
         self.cfg.resync_match_thresh = float(self.spin_match_thresh.value())
@@ -778,7 +865,11 @@ class MainWindow(QtWidgets.QMainWindow):
             QtWidgets.QMessageBox.warning(self, "Templates", "Thiếu ảnh template (cần đủ 12 quân).")
             return
 
-        grabber = ScreenGrabber()
+        # Grab ROI bằng Qt nếu có
+        if self.calib.qt_screen is not None:
+            grabber = QtScreenGrabber(self.calib.qt_screen)
+        else:
+            grabber = ScreenGrabber()
         grabber.set_roi(self.calib.roi)
         roi = grabber.grab()
         if roi is None:
@@ -820,8 +911,8 @@ class MainWindow(QtWidgets.QMainWindow):
             self.lbl_status.setText("Đợi đến lượt tôi…")
         else:
             self.lbl_status.setText("")
+            self.lbl_status.setStyleSheet("")
 
-        # Top-N
         for r in range(3):
             if r < len(lines):
                 row = lines[r]
@@ -833,7 +924,6 @@ class MainWindow(QtWidgets.QMainWindow):
                 for c in range(4):
                     self.table.item(r, c).setText("")
 
-        # Advanced
         sd = adv.get("seldepth")
         nd = adv.get("nodes")
         nps = adv.get("nps")
@@ -843,7 +933,6 @@ class MainWindow(QtWidgets.QMainWindow):
         self.lbl_nps.setText(f"NPS: {nps if nps is not None else '-'}")
         self.lbl_time.setText(f"Time: {tms if tms is not None else '-'} ms")
 
-        # PV (đầy đủ, dòng 1 là best)
         pv_lines = []
         for i, row in enumerate(lines):
             prefix = f"[{i+1}] {row.get('score','')}"
@@ -859,6 +948,8 @@ class MainWindow(QtWidgets.QMainWindow):
 
 # ========================= main =========================
 def main():
+    # Optional: software rendering nếu GPU driver “khó ở”
+    # os.environ["QT_OPENGL"] = "software"
     app = QtWidgets.QApplication(sys.argv)
     w = MainWindow()
     w.show()

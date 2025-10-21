@@ -5,4 +5,7 @@ if not exist .venv (
 )
 call .venv\Scripts\activate
 pip install -r requirements.txt
-python main_v2.py
+python -X faulthandler main_v2.py
+echo.
+echo (Nhan Enter de thoat)
+pause
