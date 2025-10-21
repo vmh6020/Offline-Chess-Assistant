@@ -1,0 +1,8 @@
+﻿pyqt6
+mss
+opencv-python
+Pillow
+python-chess
+requests
+cairosvg
+pyinstaller
